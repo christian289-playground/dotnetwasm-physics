@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>물리 실험실 · WASM Lab</title>
+  <link rel="icon" href="./icon.svg">
+  <link rel="stylesheet" href="./lab.css">
+  <link rel="stylesheet" href="./style.css">
+  <link rel="preload" id="webassembly">
+  <script type="importmap"></script>
+  <script type="module" src="./app.js"></script>
+</head>
+<body data-lab="physics">
+  <header id="topbar">
+    <div class="bar-content">
+      <a class="brand" href="https://christian289-playground.github.io/dotnetwasm-toy/" aria-label="WASM Lab 홈"><img src="./icon.svg" width="32" height="32" alt="">WASM Lab</a>
+      <a class="source" href="https://github.com/christian289-playground/dotnetwasm-physics" target="_blank" rel="noopener">GitHub ↗</a>
+    </div>
+  </header>
+  <main>
+    <div class="intro">
+      <div><h1>물리 실험실</h1><p>실물 모형을 떨어뜨리고, 굴리고, 부딪쳐 보며 중력과 마찰의 차이를 비교하세요.</p></div>
+      <span id="status" role="status">불러오는 중…</span>
+    </div>
+
+    <div class="bench">
+      <section class="stage panel" aria-label="실험 장면">
+        <div class="viewport">
+          <canvas id="view" tabindex="0" aria-label="3차원 실험대. 물체를 끌어 옮기고 빈 곳을 끌어 시점을 돌립니다. 방향키로 선택한 대상을 옮깁니다."></canvas>
+          <div id="labels" aria-hidden="true"></div>
+          <div class="hud">
+            <strong id="clock">0.000<small>초</small></strong>
+            <span id="gravity-badge"></span>
+          </div>
+          <div class="views" role="group" aria-label="시점">
+            <button data-view="all">전체</button><button data-view="side">정면</button><button data-view="top">위</button>
+          </div>
+        </div>
+        <div class="transport">
+          <button id="play" class="primary" disabled>시작</button>
+          <button id="step" disabled title="1/120초 진행 (.)">한 단계</button>
+          <button id="reset" disabled title="처음 배치로 (R)">초기화</button>
+          <label class="scrub"><span class="sr">기록 탐색</span><input id="scrub" type="range" min="0" max="0" value="0" disabled></label>
+          <div class="segments" id="speed" role="group" aria-label="재생 속도">
+            <button data-speed="1">1×</button><button data-speed="0.5">½</button><button data-speed="0.25">¼</button><button data-speed="0.1">⅒</button>
+          </div>
+        </div>
+        <p id="notice" class="hint" aria-live="polite">물체나 장치를 끌어 옮기고 시작을 누르세요.</p>
+      </section>
+
+      <aside class="controls panel" aria-label="실험 조건">
+        <section>
+          <h2>실험</h2>
+          <div id="presets" class="chips" role="group" aria-label="준비된 실험"></div>
+        </section>
+        <section>
+          <h2>환경</h2>
+          <div id="planets" class="segments wide" role="group" aria-label="중력 선택"></div>
+          <label class="field"><span>중력 가속도</span><output id="g-out"></output><input id="g" type="range" min="0" max="25" step="0.01"></label>
+          <label class="field"><span>마찰 계수</span><output id="mu-out"></output><input id="mu" type="range" min="0" max="1.2" step="0.01"></label>
+          <label class="field"><span>반발 계수</span><output id="e-out"></output><input id="e" type="range" min="0" max="0.95" step="0.01"></label>
+          <label class="field"><span>놓는 높이</span><output id="h-out"></output><input id="h" type="range" min="0.1" max="3" step="0.01"></label>
+        </section>
+        <section>
+          <h2>물체와 장치</h2>
+          <div id="items" class="items"></div>
+          <div id="editor"></div>
+        </section>
+      </aside>
+    </div>
+
+    <section class="panel readout" aria-label="실시간 측정">
+      <div class="head">
+        <h2>실시간 측정</h2>
+        <div class="segments" id="metric" role="group" aria-label="그래프 지표">
+          <button data-metric="0">속력</button><button data-metric="1">운동에너지</button><button data-metric="2">충격량</button><button data-metric="3">높이</button>
+        </div>
+        <label class="check"><input type="checkbox" id="log"> 로그 눈금</label>
+        <span class="grow"></span>
+        <button id="pin" title="현재 기록을 점선으로 남깁니다">기준으로 고정</button>
+        <button id="csv">CSV 저장</button>
+      </div>
+      <p id="axis" class="hint"></p>
+      <canvas id="chart" aria-label="시간에 따른 측정값 그래프. 누르면 그 시각으로 이동합니다."></canvas>
+      <div class="scroll"><table id="table">
+        <thead><tr><th>물체</th><th>속력<small>m/s</small></th><th>운동에너지<small>J</small></th><th>최대 충격량<small>N·s</small></th><th>누적 충격량<small>N·s</small></th><th>첫 충돌<small>초</small></th><th>자유낙하 이론<small>초</small></th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </section>
+
+    <section class="panel readout" aria-label="행성 비교">
+      <div class="head">
+        <div><h2>같은 배치, 다른 중력</h2><p class="hint">지금 배치 그대로 첫 충돌까지 각각 따로 계산합니다.</p></div>
+        <span class="grow"></span>
+        <button id="compare">지구·달·화성 비교</button>
+      </div>
+      <div id="planet-result" class="planet-result"></div>
+    </section>
+
+    <details class="panel notes">
+      <summary>계산 방법과 한계</summary>
+      <div>
+        <p>1/240초마다 C#이 충돌 거리, 마찰, 반발을 계산하고 1/120초마다 전체 상태를 기록합니다. 과거로 돌아가 다시 시작하면 그 순간의 접촉 상태까지 복원하며, 이후 기록은 새 결과로 바뀝니다.</p>
+        <ul>
+          <li>질량, 질량중심, 관성은 SimReady GLB에 담긴 값입니다. 골프공은 자료에 141.6 g으로 적혀 있어 실제 공(약 46 g)보다 무겁습니다. 공의 질량중심은 자료값이 표면에 있어 기하 중심으로 바꿨습니다.</li>
+          <li>충돌체는 구, 원통, 원뿔대, 직육면체로 단순화했습니다. 양동이 손잡이는 충돌하지 않고 안쪽에 물건이 들어가지 않습니다.</li>
+          <li>마찰과 반발은 모든 접촉에 같은 값을 씁니다. 공기 저항은 없고, 둥근 물체에는 계수 0.004의 구름 저항이 있습니다.</li>
+          <li>충격량은 1/120초 동안 접촉면에서 받은 양입니다. 바닥에 놓인 물체도 무게만큼 계속 받습니다.</li>
+          <li>시소 판은 밀도 80 kg/m³로 가정하고 회전축의 흔들림은 계산하지 않습니다. 기록은 40초까지 남습니다.</li>
+        </ul>
+        <p id="fits" class="hint"></p>
+        <p class="keys"><kbd>Space</kbd> 시작·정지 <kbd>.</kbd> <kbd>,</kbd> 앞·뒤 한 단계 <kbd>R</kbd> 초기화 <kbd>방향키</kbd> 선택 대상 이동(장면에 초점이 있을 때)</p>
+      </div>
+    </details>
+  </main>
+  <footer class="credits">
+    <span id="runtime"></span>
+    <span>모델: <a href="https://huggingface.co/datasets/nvidia/simready-assets">NVIDIA SimReady</a> · <a href="https://huggingface.co/datasets/codepawl/simready-glb">codepawl GLB 변환본</a> · <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a> · <a href="./credits.txt">모형 출처</a> · <a href="./licenses.txt">소프트웨어 라이선스</a></span>
+  </footer>
+</body>
+</html>

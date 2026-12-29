@@ -1,0 +1,21 @@
+{
+  "name": "dotnetwasm-physics",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.2"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "node scripts/serve.mjs",
+    "test": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "sculta-3d": "0.6.0",
+    "three": "0.188.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "playwright-core": "1.56.1"
+  }
+}
