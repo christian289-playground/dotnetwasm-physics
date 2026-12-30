@@ -1,6 +1,7 @@
 public sealed class Body
 {
     public Shape Shape = null!;
+    public Shape Envelope = null!;       // 자유 물체의 테두리 접촉용 외피
     public V X, Vel, Spin;
     public Q Rot = new(0, 0, 0, 1);
     public M R, InvI, Inertia, LocalI, LocalInv;
@@ -38,12 +39,15 @@ public sealed class Body
 }
 
 /// <summary>다음 단계의 초깃값으로 쓰는 접촉 충격량. 기록에도 함께 남겨 되감기가 정확히 이어지게 한다.</summary>
-public struct Warm { public int Key; public V Point, Normal, Friction; public double Push; }
+public struct Warm { public int Key; public bool Touching; public V Point, Normal, Friction; public double Push; }
+
+internal readonly record struct Impact(double Time, V Point, double Impulse);
 
 sealed class Contact
 {
     public Body A = null!, B = null!;
     public int Key;
+    public bool Continuing;
     public V N, T, S, Point;
     public V An, Bn, At, Bt, As, Bs;             // r × 축
     public V IAn, IBn, IAt, IBt, IAs, IBs;       // 관성 역행렬을 곱한 값
@@ -62,7 +66,9 @@ public sealed class World
     public double Gravity, Friction, Bounce, Time;
     public Warm[] Cache = new Warm[64];
     public int Cached;
+    internal List<Impact>? Impacts;       // 행성 비교용 별도 세계는 효과를 기록하지 않는다.
     readonly List<Contact> pool = [];
+    readonly Body wall = new();          // 네 수직 경계가 공유하는 고정 기준
     int used;
     static readonly V[] fa = new V[16], fb = new V[16], ca = new V[40], cb = new V[40];
 
@@ -111,38 +117,58 @@ public sealed class World
 
     void Finish()
     {
-        for (var i = 0; i < used; i++)
-        {
-            var c = pool[i];
-            var p = c.N * c.Pn + c.T * c.Pt + c.S * c.Ps;
-            c.A.StepImpulse -= p; c.B.StepImpulse += p;
-            if (c.Pn <= 0) continue;
-            Mark(c.A, c); Mark(c.B, c);
-            Roll(c.A, c.Pn); Roll(c.B, c.Pn);
-        }
         if (Cache.Length < used) Array.Resize(ref Cache, used * 2);
         Cached = used;
-        for (var i = 0; i < used; i++)
+        // Detect는 한 쌍의 접촉점을 연속으로 넣는다. 면 접촉도 한 번만, 충격량의 가중 중심에 표시한다.
+        for (var i = 0; i < used;)
         {
-            var c = pool[i];
-            Cache[i] = new() { Key = c.Key, Point = c.Point, Normal = c.N, Push = c.Pn, Friction = c.T * c.Pt + c.S * c.Ps };
+            var key = pool[i].Key;
+            var continuing = pool[i].Continuing;
+            var center = default(V);
+            double impulse = 0, fraction = 1;
+            do
+            {
+                var c = pool[i];
+                Cache[i++] = new()
+                {
+                    Key = key, Point = c.Point, Normal = c.N, Push = c.Pn, Friction = c.T * c.Pt + c.S * c.Ps,
+                    Touching = c.Pn > 0 || (continuing && c.Gap <= 2 * Skin)
+                };
+                var p = c.N * c.Pn + c.T * c.Pt + c.S * c.Ps;
+                c.A.StepImpulse -= p; c.B.StepImpulse += p;
+                if (c.Pn <= 0) continue;
+                Mark(c.A, c); Mark(c.B, c);
+                Roll(c.A, c.Pn); Roll(c.B, c.Pn);
+                if (continuing || Impacts == null) continue;
+                var point = c.B.Dynamic ? c.Point : c.Point + c.N * (.5 * c.Start);
+                center += point * c.Pn;
+                impulse += c.Pn;
+                fraction = Math.Min(fraction, ContactFraction(c));
+            }
+            while (i < used && pool[i].Key == key);
+            if (impulse > 0) Impacts!.Add(new(Time + fraction * H, center * (1 / impulse), impulse));
         }
         foreach (var m in Movers)
         {
             // 공중에서는 등가속도 해와 정확히 같은 위치로 보정한다.
             if (!m.Touched && !m.Hinged) m.X.Y += .5 * Gravity * H * H;
+            if (!m.Hinged) Placement.Contain(ref m.X, m.Envelope, m.R);
             var j = m.StepImpulse.Length;
             m.FrameImpulse += j; m.TotalImpulse += j;
             m.MaxSpeed = Math.Max(m.MaxSpeed, m.Vel.Length);
         }
     }
 
+    static double ContactFraction(Contact c)
+    {
+        var travel = -c.Before * H;
+        return travel > 0 ? Math.Clamp((c.Start - Skin) / travel, 0, 1) : 0;
+    }
+
     void Mark(Body m, Contact c)
     {
         if (!m.Dynamic || m.Hinged || !double.IsNaN(m.HitTime)) return;
-        // 간격은 이동 뒤 값이므로 되돌려 접촉 순간을 단계 안에서 보간한다.
-        var travel = Math.Max(0, -c.Before * H);
-        var part = travel > 0 ? Math.Clamp((c.Start - Skin) / travel, 0, 1) : 0;
+        var part = ContactFraction(c);
         m.HitTime = Time + part * H;
         m.HitDrop = m.StartY - m.X.Y;
         m.HitSpeed = Math.Abs(c.Before) - Gravity * Math.Abs(c.N.Y) * H * (1 - part);
@@ -164,6 +190,15 @@ public sealed class World
         for (var i = 0; i < Movers.Count; i++)
         {
             var m = Movers[i];
+            if (!m.Hinged)
+            {
+                // 물체 쌍(0부터), 테두리(64부터), 장치(100부터)의 접촉 기록 키를 분리한다.
+                int key = i * 256 + 64;
+                Border(m, key,     new(1, 0, 0), Design.InnerX);
+                Border(m, key + 1, new(-1, 0, 0), Design.InnerX);
+                Border(m, key + 2, new(0, 0, 1), Design.InnerZ);
+                Border(m, key + 3, new(0, 0, -1), Design.InnerZ);
+            }
             for (var j = 0; j < Statics.Count; j++)
             {
                 var s = Statics[j];
@@ -179,6 +214,21 @@ public sealed class World
                 var reach = m.Shape.Bound + o.Shape.Bound + m.Limit + o.Limit + Skin;
                 if (V.Dot(d, d) < reach * reach) Collide(m, o, i * 256 + j);
             }
+        }
+    }
+
+    // 레일 위로 튀어 올라도 안쪽 면에 닿으면 다른 접촉과 같은 마찰·반발 해법을 쓴다.
+    void Border(Body body, int key, V normal, double edge)
+    {
+        var shape = body.Envelope;
+        var limit = Skin + body.Limit + .002;
+        if (edge - V.Dot(body.X, normal) > shape.Bound + limit) return;
+        var count = shape.Feature(body.R.Back(normal), fa, out _);
+        for (var i = 0; i < count; i++)
+        {
+            var point = body.X + body.R * fa[i] + normal * shape.Radius;
+            var gap = edge - V.Dot(point, normal);
+            if (gap < limit) Add(body, wall, key, point + normal * (.5 * gap), normal, gap);
         }
     }
 
@@ -264,11 +314,14 @@ public sealed class World
         c.T = (Math.Abs(n.Y) < .8 ? V.Cross(n, new(0, 1, 0)) : V.Cross(n, new(1, 0, 0))).Unit();
         c.S = V.Cross(n, c.T);
         c.Pn = c.Pt = c.Ps = 0;
+        c.Continuing = false;
         var near = 4e-4;                          // 2 cm 이내의 이전 접촉을 이어 쓴다
         var match = -1;
         for (var i = 0; i < Cached; i++)
         {
             if (Cache[i].Key != key) continue;
+            // 이 쌍의 첫 점은 캐시가 소모되기 전이므로, 굴러서 점이 바뀌어도 접촉을 이어 간다.
+            c.Continuing |= Cache[i].Touching;
             var d = Cache[i].Point - point;
             var d2 = V.Dot(d, d);
             if (d2 < near) { near = d2; match = i; }
@@ -338,16 +391,11 @@ public sealed class World
             }
     }
 
-    /// <summary>움직이는 물체와 다른 모든 형상 사이의 최소 간격(최초 배치 확인용).</summary>
-    public double Clearance(Body m, double limit)
+    // 낙하 물체끼리는 이미 평면에서 분리했으므로 장치와의 입체 간격만 확인한다.
+    internal bool BlocksRelease(Body item, Body? board)
     {
-        var least = double.PositiveInfinity;
-        foreach (var o in Statics.Concat(Movers))
-        {
-            if (o == m) continue;
-            var n = (o.X - m.X).Unit();
-            least = Math.Min(least, Gjk.Distance(m, o, limit, ref n, out _, out _));
-        }
-        return least;
+        foreach (var part in Statics)
+            if (Placement.TooClose(item, part)) return true;
+        return board != null && Placement.TooClose(item, board);
     }
 }

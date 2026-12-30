@@ -14,6 +14,7 @@
 ## 구현 방식
 
 - 계산 간격은 1/240초, 기록 간격은 1/120초(최대 40초)다. 기록에는 자세·속도뿐 아니라 접촉 충격량 캐시도 담아 되감은 뒤 재개한 결과가 처음 계산과 정확히 같아야 한다.
+- 페이지의 개발 노트(`src/wwwroot/index.html`의 `#dev-notes`)는 실제 구현을 설명한다. 렌더링·물리·배포 방식을 바꾸면 함께 고친다.
 - 장치 치수를 바꿀 때는 `Design.Script`와 `Design.Colliders`를 함께 고친다. 화면은 `Lab.Deviation`으로 Sculta 정점과 충돌체의 차이를 표시하고 검사는 1.5 mm 미만을 요구한다.
 - 물체의 질량·질량중심·관성은 GLB의 KHR_physics_rigid_bodies 값에서, 크기는 정점에서 읽는다. 숫자를 코드에 옮겨 적지 않는다.
 - src/는 .NET 프로젝트, web/는 esbuild 브라우저 모듈, src/wwwroot/는 정적 화면·모형이다. npm ci --ignore-scripts → npm run build → npm test 후 필요시 npm start 로 /dotnetwasm-physics/를 확인한다. GitHub Actions는 검사된 artifacts/site/를 Jekyll 없이 Pages에 직접 게시한다. _framework 누락 금지.

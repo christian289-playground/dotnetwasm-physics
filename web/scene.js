@@ -2,10 +2,10 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
-const views = { all: [1.9, 2.45, 4.15], side: [0, .75, 5.2], top: [0, 5.6, .01] };
+const views = { all: [1.9, 2.45, 4.15], side: [0, .75, 5.2], top: [0, 5.6, 0] };
 
 // 화면만 담당한다. 자세와 크기는 모두 C#에서 받은 값을 그대로 쓴다.
-export function createScene(canvas, { pick, drag, drop }) {
+export function createScene(canvas, { pick, drag }) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.shadowMap.enabled = true;
@@ -38,8 +38,12 @@ export function createScene(canvas, { pick, drag, drop }) {
   ground.receiveShadow = true;
   scene.add(ground);
 
-  const camera = new THREE.PerspectiveCamera(36, 1, .05, 60);
+  const perspective = new THREE.PerspectiveCamera(36, 1, .05, 60);
+  // 평면도에서는 높이와 무관하게 바닥의 같은 지점이 같은 픽셀에 놓인다.
+  const plan = new THREE.OrthographicCamera(-1, 1, 1, -1, .05, 60);
+  let camera = perspective;
   const controls = new OrbitControls(camera, canvas);
+  controls.minZoom = .5; controls.maxZoom = 10;
   controls.enableDamping = true;
   controls.maxPolarAngle = Math.PI * .495;
   controls.minDistance = .5; controls.maxDistance = 9;
@@ -55,17 +59,31 @@ export function createScene(canvas, { pick, drag, drop }) {
   function resize() {
     const { clientWidth: w, clientHeight: h } = canvas.parentElement;
     renderer.setSize(w, h, false);
-    const before = camera.aspect;
-    camera.aspect = w / h;
-    camera.updateProjectionMatrix();
-    if (Math.abs(before - camera.aspect) > .3) view('all');
+    const before = perspective.aspect;
+    const aspect = w / h;
+    perspective.aspect = aspect;
+    perspective.updateProjectionMatrix();
+    plan.top = Math.max(1.8, 2.4 / aspect);
+    plan.bottom = -plan.top;
+    plan.right = plan.top * aspect;
+    plan.left = -plan.right;
+    plan.updateProjectionMatrix();
+    if (camera === perspective && Math.abs(before - aspect) > .3) view('all');
     dirty = true;
   }
   function view(name) {
-    controls.target.set(0, name === 'top' ? 0 : camera.aspect < 1.2 ? .62 : .42, 0);
-    const far = Math.max(1, 1.45 / camera.aspect);
+    // 이전 시점에서 남은 회전 관성이 새 시점을 기울이지 않도록 먼저 소진한다.
+    controls.enableDamping = false;
+    controls.update();
+    controls.enableDamping = true;
+    camera = name === 'top' ? plan : perspective;
+    controls.object = camera;
+    camera.zoom = 1;
+    camera.updateProjectionMatrix();
+    controls.target.set(0, name === 'top' ? 0 : perspective.aspect < 1.2 ? .62 : .42, 0);
+    const far = Math.max(1, 1.45 / perspective.aspect);
     camera.position.fromArray(views[name]).multiplyScalar(far);
-    if (far > 1.5) controls.maxDistance = 9 * far;
+    controls.maxDistance = 9 * far;
     scene.fog.near = 7 * far; scene.fog.far = 17 * far;
     controls.update();
     dirty = true;
@@ -112,7 +130,6 @@ export function createScene(canvas, { pick, drag, drop }) {
   });
   const release = () => {
     if (!held) return;
-    if (held.moved) drop();
     held = null; controls.enabled = true; canvas.style.cursor = '';
   };
   canvas.addEventListener('pointerup', release);
@@ -129,13 +146,14 @@ export function createScene(canvas, { pick, drag, drop }) {
     },
     select(object) {
       outline.visible = !!object?.visible;
-      if (outline.visible) outline.box.setFromObject(object).expandByScalar(.012);
+      if (outline.visible) outline.box.setFromObject(object).expandByScalar(.001);
       dirty = true;
     },
     project(point) {
       const p = point.clone().project(camera);
       return { x: (p.x + 1) / 2 * canvas.clientWidth, y: (1 - p.y) / 2 * canvas.clientHeight, visible: p.z < 1 };
     },
+    get stats() { return renderer.info.render; },
     render() {
       controls.update();
       if (!dirty) return false;

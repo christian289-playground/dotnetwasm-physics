@@ -3,6 +3,7 @@ import { boot, ready, fail, model, part, generate } from './lab.js';
 import { bodies, fixtures, planets, presets } from './setup.js';
 import { createScene } from './scene.js';
 import { createChart } from './chart.js';
+import { createImpactLayer } from './impacts.js';
 
 const $ = s => document.querySelector(s);
 const metrics = [['속력', 'm/s'], ['운동에너지(병진+회전)', 'J'], ['1/120초 동안 받은 충격량', 'N·s'], ['질량중심 높이', 'm']];
@@ -10,7 +11,7 @@ const width = 1 + bodies.length * 5;
 const DECK = 0, SEESAW = 2, PLANK = 4;
 const fixed = (v, n) => Number.isFinite(v) ? v.toFixed(n) : '–';
 
-let lab, view, chart, state, selected = null;
+let lab, view, chart, effects, state, selected = null;
 let playing = false, speed = 1, metric = 0, last = 0, still = 0, chartAt = 0, chartDirty = true;
 let rows = [], pinned = [], pinnedTable = null, pinnedGravity = 0;
 const objects = [], ghosts = [], arrows = [], labels = [], specs = [];
@@ -23,22 +24,23 @@ async function loadBody(info, index) {
   const gltf = await model(info.id);
   const root = gltf.scene;
   root.updateMatrixWorld(true);
-  const points = [], motions = [], v = new THREE.Vector3();
+  const points = [], attachments = [], motions = [], v = new THREE.Vector3();
   root.traverse(o => {
     const node = gltf.parser.associations.get(o)?.nodes;
     const motion = gltf.parser.json.nodes[node]?.extensions?.KHR_physics_rigid_bodies?.motion;
     if (motion) motions.push(motion.mass, ...v.fromArray(motion.centerOfMass).applyMatrix4(o.matrixWorld), ...motion.inertiaDiagonal);
     if (!o.isMesh) return;
     o.castShadow = o.receiveShadow = true;
-    for (let p = o; p; p = p.parent) if (p.name.startsWith('sm_handle')) return;
+    let target = points;
+    for (let p = o; p; p = p.parent) if (p.name.startsWith('sm_handle')) target = attachments;
     const position = o.geometry.attributes.position;
-    for (let i = 0; i < position.count; i++) points.push(...v.fromBufferAttribute(position, i).applyMatrix4(o.matrixWorld));
+    for (let i = 0; i < position.count; i++) target.push(...v.fromBufferAttribute(position, i).applyMatrix4(o.matrixWorld));
   });
-  return { index, info, root, points, motions };
+  return { index, info, root, points, motions, attachments };
 }
 
-function addBody({ index, info, root, points, motions }) {
-  const [mass, x, y, z, r0, r1, error] = lab.AddModel(info.name, info.kind, points, motions);
+function addBody({ index, info, root, points, motions, attachments }) {
+  const [mass, x, y, z, r0, r1, error] = lab.AddModel(info.name, info.kind, points, motions, attachments);
   specs[index] = { mass, size: [x, y, z], r0, r1, error };
   const object = new THREE.Group();
   object.add(root);
@@ -109,13 +111,44 @@ function outline() {
 
 /* ---------- 실험 상태 ---------- */
 
-// 배치가 바뀌면 C#에 넘기고 시각 0부터 다시 시작한다.
+// C#이 배치를 승인한 후에만 조작부·장면·기록을 갱신한다.
+function setPlacement(item, change) {
+  const data = entry(item);
+  const p = change ? { ...data, ...change } : data;
+  const limits = item.type === 'body'
+    ? lab.SetBody(item.id, p.on, p.x, p.z, p.yaw, p.lay)
+    : lab.SetFixture(item.id, p.on, p.x, p.z, p.yaw, p.p1, p.p2, p.p3);
+  if (limits.length !== 6) {
+    if (item.type === 'fixture' && change) effects.contact(item.id, limits);
+    const names = [describe(item).name];
+    for (let i = 0; i < limits.length; i += 4) names.push(describe({ type: item.type, id: limits[i] }).name);
+    return `${names.join(' · ')} 위치가 겹칩니다.`;
+  }
+  if (change) Object.assign(data, change);
+  [data.x, data.z, data.minX, data.maxX, data.minZ, data.maxZ] = limits;
+}
+
+function editPlacement(item, change, onCanvas = false) {
+  const conflict = setPlacement(item, change);
+  const warning = $('#placement-error');
+  warning.hidden = !conflict || onCanvas;
+  if (conflict) {
+    if (onCanvas) say(`${conflict} 빈 곳으로 옮겨 주세요.`);
+    else warning.textContent = conflict;
+    return false;
+  }
+  effects.release();
+  custom();
+  apply();
+  say('배치를 바꿔 처음 상태로 되돌렸습니다.');
+  return true;
+}
+
 function apply() {
   pause();
   lab.SetHeight(state.height);
   lab.SetWorld(state.g, state.mu, state.e);
-  state.bodies.forEach((b, i) => lab.SetBody(i, b.on, b.x, b.z, b.yaw, b.lay));
-  for (const [kind, f] of Object.entries(state.fixtures)) lab.SetFixture(+kind, f.on, f.x, f.z, f.yaw, f.p1, f.p2, f.p3);
+  if (selected) syncPosition();
   lab.Reset();
   rows = [...lab.Rows(0)];
   $('#planet-result').replaceChildren();
@@ -137,6 +170,7 @@ function play() {
   if (cursor < count - 1) say(`${lab.Info()[0].toFixed(3)}초부터 다시 계산합니다. 이후 기록은 새 결과로 바뀝니다.`);
   else say('');
   rows.length = (cursor + 1) * width;
+  effects.clear();
   playing = true; still = 0; last = performance.now();
   $('#play').textContent = '일시정지';
 }
@@ -150,6 +184,7 @@ function pause(message) {
 
 function step() {
   pause();
+  effects.clear();
   rows.length = (lab.Info()[1] + 1) * width;
   if (!lab.Step(1)) return say('기록이 40초에 도달했습니다.');
   collect();
@@ -159,6 +194,7 @@ function step() {
 
 function seek(frame) {
   pause();
+  effects.clear();
   lab.Seek(Math.round(frame));
   refresh();
 }
@@ -240,6 +276,22 @@ function drawLabels() {
   });
 }
 
+const triangles = $('#triangles'), drawCalls = $('#draw-calls');
+const countFormat = new Intl.NumberFormat('ko-KR');
+
+// Three.js r188은 그림자 패스 직전에 통계를 초기화한다.
+function showStats() {
+  const stats = view.stats;
+  if (stats.triangles !== Number(triangles.value)) {
+    triangles.value = stats.triangles;
+    triangles.textContent = countFormat.format(stats.triangles);
+  }
+  if (stats.calls !== Number(drawCalls.value)) {
+    drawCalls.value = stats.calls;
+    drawCalls.textContent = countFormat.format(stats.calls);
+  }
+}
+
 function drawChart() {
   const log = $('#log').checked;
   chart.draw({ rows, width, pinned, metric, log, time: lab.Info()[0], on: bodies.map((_, i) => i).filter(i => state.bodies[i].on) });
@@ -262,7 +314,12 @@ function frame(now) {
     }
     refresh();
   }
-  if (view.render()) drawLabels();
+  const rendered = view.render();
+  effects.render(now, rendered ? lab.VisibleImpacts() : null);
+  if (rendered) {
+    drawLabels();
+    showStats();
+  }
   if (chartDirty && (!playing || now - chartAt > 60)) { chartAt = now; drawChart(); }
 }
 
@@ -282,12 +339,18 @@ function showWorld() {
 }
 
 function usePreset(index) {
+  effects.clear();
   const p = structuredClone(presets[index]);
   state = { ...p, g: state?.g ?? planets[0].g };
   speed = p.speed;
   press($('#presets'), b => +b.dataset.preset === index);
   select(null);
   showWorld();
+  lab.ClearLayout();
+  for (const item of items) {
+    const conflict = setPlacement(item);
+    if (conflict) throw new Error(`${p.name}: ${conflict}`);
+  }
   showItems();
   apply();
   say('물체나 장치를 끌어 옮기고 시작을 누르세요.');
@@ -297,9 +360,10 @@ const custom = () => press($('#presets'), () => false);
 const entry = item => (item.type === 'body' ? state.bodies : state.fixtures)[item.id];
 const describe = item => (item.type === 'body' ? bodies : fixtures)[item.id];
 
+const items = [...bodies.map((_, id) => ({ type: 'body', id })), ...Object.keys(fixtures).map(id => ({ type: 'fixture', id: +id }))];
+
 function showItems() {
-  const list = [...bodies.map((_, id) => ({ type: 'body', id })), ...Object.keys(fixtures).map(id => ({ type: 'fixture', id: +id }))];
-  $('#items').replaceChildren(...list.map(item => {
+  $('#items').replaceChildren(...items.map(item => {
     const { name, color } = describe(item);
     const el = document.createElement('div');
     el.className = 'item';
@@ -308,7 +372,12 @@ function showItems() {
     el.innerHTML = `<input type="checkbox" aria-label="${name} 사용"><button>${name}</button>`;
     const [box, button] = el.children;
     box.checked = entry(item).on;
-    box.onchange = () => { entry(item).on = box.checked; custom(); select(box.checked ? item : null); apply(); };
+    box.onchange = () => {
+      select(item);
+      const accepted = editPlacement(item, { on: box.checked });
+      box.checked = entry(item).on;
+      if (accepted && !box.checked) select(null);
+    };
     button.onclick = () => select(item);
     return el;
   }));
@@ -318,20 +387,36 @@ function showItems() {
 const markItems = () => $('#items').childNodes.forEach(el => { el.dataset.selected = !!selected && el.dataset.key === selected.type + selected.id; });
 
 function select(item) {
+  effects.release();
   selected = item;
   markItems();
   outline();
   showEditor();
 }
 
+function syncPosition() {
+  const data = entry(selected);
+  for (const axis of ['x', 'z']) {
+    const input = $(`#editor input[data-key="${axis}"]`);
+    input.min = axis === 'x' ? data.minX : data.minZ;
+    input.max = axis === 'x' ? data.maxX : data.maxZ;
+    input.value = data[axis];
+    input.previousElementSibling.textContent = `${data[axis].toFixed(2)} m`;
+  }
+}
+
 function showEditor() {
   const root = $('#editor');
   if (!selected) { root.innerHTML = '<p class="hint">이름을 누르면 위치와 치수를 바꿀 수 있습니다.</p>'; return; }
   const item = selected, data = entry(item), info = describe(item);
-  root.innerHTML = `<h3>${info.name}</h3><p class="hint" id="fit"></p>`;
+  root.innerHTML = `<h3>${info.name}</h3>
+    <div class="editor-info hint">
+      <p id="placement-error" role="status" hidden></p>
+      <p id="fit"></p>
+    </div>`;
   const fields = [...(info.fields ?? []),
-    { key: 'x', label: '좌우 위치', min: -2, max: 2, step: .01, unit: 'm' },
-    { key: 'z', label: '앞뒤 위치', min: -1.1, max: 1.1, step: .01, unit: 'm' },
+    { key: 'x', label: '좌우 위치', min: data.minX, max: data.maxX, step: .01, unit: 'm' },
+    { key: 'z', label: '앞뒤 위치', min: data.minZ, max: data.maxZ, step: .01, unit: 'm' },
     { key: 'yaw', label: '방향', min: -180, max: 180, step: 5, unit: '°' }];
   for (const f of fields) {
     const label = document.createElement('label');
@@ -345,7 +430,11 @@ function showEditor() {
     input.dataset.key = f.key;
     input.value = data[f.key];
     const show = () => { if (output) output.textContent = `${data[f.key].toFixed(f.step < 1 ? 2 : 0)} ${f.unit}`; };
-    input.oninput = () => { data[f.key] = +input.value; show(); custom(); apply(); };
+    input.oninput = () => {
+      editPlacement(item, { [f.key]: +input.value });
+      input.value = data[f.key];
+      show();
+    };
     show();
     root.append(label);
   }
@@ -356,7 +445,10 @@ function showEditor() {
       row.innerHTML = '<label class="check"><input type="checkbox"> 눕혀 놓기</label>';
       const box = row.querySelector('input');
       box.checked = data.lay;
-      box.onchange = () => { data.lay = box.checked; custom(); apply(); };
+      box.onchange = () => {
+        editPlacement(item, { lay: box.checked });
+        box.checked = data.lay;
+      };
     }
   } else {
     row.innerHTML = '<button data-format="glb">GLB 저장</button><button data-format="stl">STL 저장</button>';
@@ -432,7 +524,7 @@ function bind() {
   $('#log').onchange = () => { chartDirty = true; };
   $('#play').onclick = () => playing ? pause('일시정지했습니다. 막대를 움직이면 지난 기록을 볼 수 있습니다.') : play();
   $('#step').onclick = step;
-  $('#reset').onclick = () => { apply(); say('처음 배치로 돌아왔습니다.'); };
+  $('#reset').onclick = () => { effects.clear(); apply(); say('처음 배치로 돌아왔습니다.'); };
   $('#scrub').oninput = e => seek(+e.target.value);
   $('#pin').onclick = () => {
     if (pinned.length) { lab.Unpin(); pinned = []; pinnedTable = null; say('기준 기록을 지웠습니다.'); }
@@ -451,7 +543,9 @@ function bind() {
   $('#compare').onclick = comparePlanets;
   new ResizeObserver(() => { chartDirty = true; }).observe($('#chart'));
 
+  $('#editor').addEventListener('pointerdown', effects.release);
   addEventListener('keydown', e => {
+    if (!e.repeat) effects.release();
     if (e.ctrlKey || e.metaKey || e.altKey || e.target.matches('input, select, summary, a')) return;
     const onView = e.target === $('#view');
     if (e.code === 'Space' && !e.target.matches('button')) $('#play').click();
@@ -460,21 +554,17 @@ function bind() {
     else if (e.code === 'KeyR') $('#reset').click();
     else if (onView && selected && e.key.startsWith('Arrow')) {
       const data = entry(selected);
-      if (e.key === 'ArrowLeft') move(data, data.x - .05, data.z);
-      if (e.key === 'ArrowRight') move(data, data.x + .05, data.z);
-      if (e.key === 'ArrowUp') move(data, data.x, data.z - .05);
-      if (e.key === 'ArrowDown') move(data, data.x, data.z + .05);
-      showEditor();
+      if (e.key === 'ArrowLeft') move(selected, data.x - .05, data.z);
+      if (e.key === 'ArrowRight') move(selected, data.x + .05, data.z);
+      if (e.key === 'ArrowUp') move(selected, data.x, data.z - .05);
+      if (e.key === 'ArrowDown') move(selected, data.x, data.z + .05);
     } else return;
     e.preventDefault();
   });
 }
 
-function move(data, x, z) {
-  data.x = Math.round(Math.min(2, Math.max(-2, x)) * 100) / 100;
-  data.z = Math.round(Math.min(1.1, Math.max(-1.1, z)) * 100) / 100;
-  custom();
-  apply();
+function move(item, x, z) {
+  editPlacement(item, { x: Math.round(x * 100) / 100, z: Math.round(z * 100) / 100 }, true);
 }
 
 try {
@@ -486,10 +576,10 @@ try {
     drag(item, dx, dz, first) {
       const data = entry(item);
       if (first) origin = { x: data.x, z: data.z };
-      move(data, origin.x + dx, origin.z + dz);
-    },
-    drop() { showEditor(); say('배치를 바꿔 처음 상태로 되돌렸습니다.'); }
+      move(item, origin.x + dx, origin.z + dz);
+    }
   });
+  effects = createImpactLayer($('#impacts'), view.project);
   chart = createChart($('#chart'), bodies.map(b => b.color), time => seek(time * 120));
   for (const kind of [DECK, 1, 2, 3]) {
     groups[kind] = new THREE.Group();
@@ -506,7 +596,9 @@ try {
   bind();
   usePreset(0);
   await building;
-  view.render(); drawLabels(); drawChart();
+  view.render(); drawLabels(); showStats(); drawChart();
+  $('#renderer').textContent = `Three.js r${THREE.REVISION} · WebGL 2`;
+  $('#render-info').hidden = false;
   for (const id of ['play', 'step', 'reset', 'scrub']) $(`#${id}`).disabled = false;
   requestAnimationFrame(frame);
   if (document.body.dataset.state !== 'error') ready('실험 준비 완료');

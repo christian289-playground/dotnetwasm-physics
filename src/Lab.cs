@@ -10,8 +10,10 @@ sealed class Model
     public double Mass;
     public V Center;                     // GLB 원점에서 질량중심까지
     public M Inertia;
-    public bool On, Lay;
-    public double X, Z, Yaw;
+    public Shape Envelope = null!;
+    public bool On;
+    public double X, Z;
+    public Q Rotation;
 }
 
 sealed class Frame
@@ -19,6 +21,7 @@ sealed class Frame
     public double Time, Gravity;
     public double[] State = [];
     public Warm[] Warm = [];
+    public int ImpactCount;
 }
 
 /// <summary>화면과 연결되는 실험 상태. 계산, 기록, 되감기, 비교를 모두 여기서 맡는다.</summary>
@@ -28,18 +31,21 @@ public static partial class Lab
     const double FrameTime = 1.0 / 120;
     static readonly List<Model> models = [];
     static readonly Fixture[] fixtures = new Fixture[4];
+    static readonly List<Shape>[] parts = new List<Shape>[4];
+    static Shape plankShape = null!;
     static double gravity = 9.80665, friction = .5, bounce = .4, height = 1.2, remainder;
     static World world = new();
     static Body?[] bodies = [];
     static Body? plank;
     static readonly List<Frame> frames = [];
+    static readonly List<Impact> impacts = [];
     static int cursor;
     static Frame[] pinned = [];
     static double PostHeight => Math.Ceiling((height + .3) * 2) / 2;
 
     /// <summary>GLB 정점과 KHR_physics_rigid_bodies 값(부품마다 질량, 중심 3, 관성 3)을 받아 충돌체를 맞춘다.</summary>
     [JSExport]
-    public static double[] AddModel(string name, string kind, double[] points, double[] motions)
+    public static double[] AddModel(string name, string kind, double[] points, double[] motions, double[] attachments)
     {
         V min = new(9, 9, 9), max = new(-9, -9, -9);
         for (var i = 0; i < points.Length; i += 3)
@@ -77,13 +83,28 @@ public static partial class Lab
             "box" => Shape.Box(min - model.Center, max - model.Center),
             _ => Shape.Frustum(new V(axis.X, min.Y, axis.Z) - model.Center, r0, r1, size.Y)
         };
-        // 충돌체 밖으로 나온 정점의 최대 거리
+        // 일반 충돌은 본체만, 실험대 외곽은 손잡이까지 포함한 보수적인 외피를 쓴다.
+        double radius = Math.Max(r0, r1), low = min.Y, high = max.Y;
         if (kind != "box")
             for (var i = 0; i < points.Length; i += 3)
             {
                 double x = points[i] - axis.X, y = points[i + 1], z = points[i + 2] - axis.Z, r = Math.Sqrt(x * x + z * z);
+                radius = Math.Max(radius, r);
                 error = Math.Max(error, kind == "sphere" ? Math.Sqrt(r * r + (y - middle.Y) * (y - middle.Y)) - r0 : r - (r0 + (r1 - r0) * (y - min.Y) / size.Y));
             }
+        for (var i = 0; i < attachments.Length; i += 3)
+        {
+            double x = attachments[i] - axis.X, z = attachments[i + 2] - axis.Z;
+            radius = Math.Max(radius, Math.Sqrt(x * x + z * z));
+            low = Math.Min(low, attachments[i + 1]);
+            high = Math.Max(high, attachments[i + 1]);
+        }
+        model.Envelope = kind switch
+        {
+            "box" => model.Shape,
+            "sphere" => Shape.Sphere(default, r0 + error),
+            _ => Shape.Frustum(new V(axis.X, low, axis.Z) - model.Center, radius, radius, high - low)
+        };
         models.Add(model);
         return [model.Mass, size.X, size.Y, size.Z, r0, r1, error * 1000];
     }
@@ -117,16 +138,81 @@ public static partial class Lab
 
     [JSExport] public static void SetHeight(double value) => height = value;
 
+    // 미리 설정한 실험을 불러올 때 이전 실험의 배치와 비교하지 않는다.
     [JSExport]
-    public static void SetBody(int i, bool on, double x, double z, double yaw, bool lay)
+    public static void ClearLayout()
     {
-        var m = models[i];
-        m.On = on; m.X = x; m.Z = z; m.Yaw = yaw * Math.PI / 180; m.Lay = lay;
+        foreach (var m in models) m.On = false;
+        for (var i = 1; i < fixtures.Length; i++) fixtures[i].On = false;
     }
 
+    // 성공하면 위치와 범위 6개, 물체끼리 겹치면 상대 번호 하나를 반환한다.
     [JSExport]
-    public static void SetFixture(int kind, bool on, double x, double z, double yaw, double p1, double p2, double p3) =>
-        fixtures[kind] = new() { On = on, X = x, Z = z, Yaw = yaw * Math.PI / 180, P1 = p1, P2 = p2, P3 = p3 };
+    public static double[] SetBody(int i, bool on, double x, double z, double yaw, bool lay)
+    {
+        var m = models[i];
+        var turn = Q.Axis(new(0, 1, 0), yaw * Math.PI / 180);
+        var orientation = lay ? turn * Q.Axis(new(1, 0, 0), Math.PI / 2) : turn;
+        var rotation = M.From(orientation);
+        var range = new Placement();
+        range.Include(m.Envelope, rotation);
+        var limits = range.Place(ref x, ref z);
+        if (on)
+        {
+            var candidate = new Footprint(x, z, rotation, m.Envelope);
+            for (var j = 0; j < models.Count; j++)
+            {
+                var other = models[j];
+                if (j == i || !other.On) continue;
+                if (candidate.Blocker(new(other.X, other.Z, M.From(other.Rotation), other.Envelope)) != null) return [j];
+            }
+        }
+        m.On = on; m.X = x; m.Z = z; m.Rotation = orientation;
+        return limits;
+    }
+
+    static Footprint FixtureFootprint(int kind)
+    {
+        var f = fixtures[kind];
+        return new(f.X, f.Z, M.From(Q.Axis(new(0, 1, 0), f.Yaw)),
+            kind == Design.Seesaw ? plankShape : null, parts[kind], f.P2);
+    }
+
+    // 장치 배치 실패 시 각 상대의 [번호, 표면 X, Y, Z]를 보낸다. 실험의 충격량 기록과는 별개다.
+    [JSExport]
+    public static double[] SetFixture(int kind, bool on, double x, double z, double yaw, double p1, double p2, double p3)
+    {
+        var old = fixtures[kind];
+        var resized = old.P1 != p1 || old.P2 != p2 || old.P3 != p3;
+        var f = new Fixture { On = on, X = x, Z = z, Yaw = yaw * Math.PI / 180, P1 = p1, P2 = p2, P3 = p3 };
+        var pieces = resized ? Design.Colliders(kind, f, PostHeight) : parts[kind];
+        var board = kind != Design.Seesaw ? null : resized ? Design.PlankShape(f) : plankShape;
+        var rotation = M.From(Q.Axis(new(0, 1, 0), f.Yaw));
+        var range = new Placement();
+        foreach (var part in pieces) range.Include(part, rotation);
+        if (board != null) range.Include(board, rotation);
+        var limits = range.Place(ref f.X, ref f.Z);
+        if (on)
+        {
+            var candidate = new Footprint(f.X, f.Z, rotation, board, pieces, f.P2);
+            List<double>? blocked = null;
+            for (var j = 1; j < fixtures.Length; j++)
+            {
+                if (j == kind || !fixtures[j].On) continue;
+                var other = FixtureFootprint(j);
+                if (candidate.Blocker(other) is not { } blocker) continue;
+                var previous = old.On ? FixtureFootprint(kind) : candidate;
+                var point = previous.PointOn(other, blocker);
+                blocked ??= [];
+                blocked.Add(j); blocked.Add(point.X); blocked.Add(point.Y); blocked.Add(point.Z);
+            }
+            if (blocked != null) return blocked.ToArray();
+        }
+        fixtures[kind] = f;
+        parts[kind] = pieces;
+        if (board != null) plankShape = board;
+        return limits;
+    }
 
     [JSExport] public static string Script(int kind) => Design.Script(kind, fixtures[kind == Design.Plank ? Design.Seesaw : kind], PostHeight);
 
@@ -134,8 +220,7 @@ public static partial class Lab
     [JSExport]
     public static double Deviation(int kind, double[] points)
     {
-        var f = fixtures[kind == Design.Plank ? Design.Seesaw : kind];
-        var shapes = kind == Design.Plank ? [Design.PlankShape(f)] : Design.Colliders(kind, f, PostHeight);
+        var shapes = kind == Design.Plank ? [plankShape] : parts[kind];
         var pieces = shapes.Select(s => new Body { Shape = s, R = M.Diagonal(1, 1, 1) }).ToArray();
         var probe = new Body { Shape = Shape.Sphere(default, 1e-9), R = M.Diagonal(1, 1, 1) };
         var worst = 0.0;
@@ -162,7 +247,7 @@ public static partial class Lab
             var f = fixtures[kind];
             if (kind != Design.Deck && !f.On) continue;
             var yaw = Q.Axis(new(0, 1, 0), f.Yaw);
-            foreach (var shape in Design.Colliders(kind, f, PostHeight))
+            foreach (var shape in parts[kind])
             {
                 var s = new Body { Shape = shape, X = new(f.X, 0, f.Z), Rot = yaw, Skip = kind == Design.Seesaw };
                 s.Refresh();
@@ -175,7 +260,7 @@ public static partial class Lab
             var inertia = mass * (f.P1 * f.P1 + Design.PlankThick * Design.PlankThick) / 12;
             board = new()
             {
-                Shape = Design.PlankShape(f), X = new(f.X, f.P2, f.Z), Rot = yaw, Yaw = yaw, Dynamic = true, Hinged = true, Mass = mass,
+                Shape = plankShape, X = new(f.X, f.P2, f.Z), Rot = yaw, Yaw = yaw, Dynamic = true, Hinged = true, Mass = mass,
                 LocalI = M.Diagonal(0, 0, inertia), LocalInv = M.Diagonal(0, 0, 1 / inertia)
             };
             board.HingeAxis = M.From(yaw) * new V(0, 0, 1);
@@ -187,17 +272,17 @@ public static partial class Lab
         {
             var m = models[i];
             if (!m.On) continue;
-            var turn = Q.Axis(new(0, 1, 0), m.Yaw);
             var b = new Body
             {
-                Shape = m.Shape, Dynamic = true, Mass = m.Mass, InvMass = 1 / m.Mass, LocalI = m.Inertia, LocalInv = m.Inertia.Inverse(),
-                Rot = m.Lay ? turn * Q.Axis(new(1, 0, 0), Math.PI / 2) : turn
+                Shape = m.Envelope, Envelope = m.Envelope, Dynamic = true, Mass = m.Mass, InvMass = 1 / m.Mass,
+                LocalI = m.Inertia, LocalInv = m.Inertia.Inverse(), Rot = m.Rotation
             };
             b.Refresh();
             double bottom = b.Support(new(0, -1, 0)).Y - b.Shape.Radius;
             b.X = new(m.X, height - bottom, m.Z);
-            // 장치나 다른 물체와 겹치면 5 mm 넘게 떨어질 때까지 위로 올린다.
-            for (var k = 0; k < 400 && w.Clearance(b, .02) < .005; k++) b.X.Y += .01;
+            // 장치 위로 떨어뜨릴 수는 있지만 처음부터 장치 안에 놓이지 않게 손잡이까지 검사한다.
+            while (w.BlocksRelease(b, board)) b.X.Y += .01;
+            b.Shape = m.Shape;
             b.StartY = b.X.Y;
             w.Movers.Add(b);
             list[i] = b;
@@ -209,7 +294,10 @@ public static partial class Lab
     [JSExport]
     public static void Reset()
     {
+        parts[Design.Deck] = Design.Colliders(Design.Deck, fixtures[Design.Deck], PostHeight);
         (world, bodies, plank) = Build();
+        impacts.Clear();
+        world.Impacts = impacts;
         frames.Clear(); cursor = 0; remainder = 0;
         frames.Add(Capture());
     }
@@ -225,7 +313,7 @@ public static partial class Lab
             row.CopyTo(s, i * Stride);
         }
         if (plank != null) { s[^2] = plank.Angle; s[^1] = V.Dot(plank.Spin, plank.HingeAxis); }
-        return new() { Time = world.Time, Gravity = world.Gravity, State = s, Warm = world.Cache[..world.Cached] };
+        return new() { Time = world.Time, Gravity = world.Gravity, State = s, Warm = world.Cache[..world.Cached], ImpactCount = impacts.Count };
     }
 
     static void Restore(Frame f)
@@ -263,7 +351,12 @@ public static partial class Lab
     [JSExport]
     public static int Step(int n)
     {
-        if (cursor < frames.Count - 1) frames.RemoveRange(cursor + 1, frames.Count - cursor - 1);
+        if (cursor < frames.Count - 1)
+        {
+            var keep = frames[cursor].ImpactCount;
+            impacts.RemoveRange(keep, impacts.Count - keep);
+            frames.RemoveRange(cursor + 1, frames.Count - cursor - 1);
+        }
         Apply(world);
         var done = 0;
         for (; done < n && frames.Count < Limit + 1; done++)
@@ -309,7 +402,10 @@ public static partial class Lab
             var sign = a[k + 3] * b[k + 3] + a[k + 4] * b[k + 4] + a[k + 5] * b[k + 5] + a[k + 6] * b[k + 6] < 0 ? -1 : 1;
             double Mix(int n, int s = 1) => a[k + n] * (1 - t) + s * b[k + n] * t;
             var q = new Q(Mix(3, sign), Mix(4, sign), Mix(5, sign), Mix(6, sign)).Unit();
-            var p = new V(Mix(0), Mix(1), Mix(2)) - M.From(q) * models[i].Center;
+            var rotation = M.From(q);
+            var p = new V(Mix(0), Mix(1), Mix(2));
+            if (t < 1) Placement.Contain(ref p, models[i].Envelope, rotation);
+            p -= rotation * models[i].Center;
             double[] row = [1, p.X, p.Y, p.Z, q.X, q.Y, q.Z, q.W];
             row.CopyTo(o, j);
         }
@@ -320,6 +416,32 @@ public static partial class Lab
     /// <summary>재생 중에는 기록 두 개 사이를 보간해 느린 화면도 매끄럽게 보인다.</summary>
     [JSExport]
     public static double[] Pose() => Poses(frames[Math.Max(0, cursor - 1)], frames[cursor], remainder > 0 ? remainder / FrameTime : 1);
+
+    /// <summary>화면 자세와 같은 시각에 보이는 접촉만 [x, y, z, 수직 충격량, 진행률]로 묶는다.</summary>
+    [JSExport]
+    public static double[] VisibleImpacts()
+    {
+        const double duration = .32;
+        var now = world.Time - (cursor > 0 && remainder > 0 ? FrameTime - remainder : 0);
+        var end = frames[cursor].ImpactCount;
+        // 한 단계 안에서 여러 쌍이 부딪힌 순서는 접촉 시각 순서와 다를 수 있다.
+        var start = end;
+        while (start > 0 && impacts[start - 1].Time >= now - duration - World.H) start--;
+        if (start == end) return [];
+        var count = 0;
+        for (var i = start; i < end; i++)
+            if (impacts[i].Time > now - duration && impacts[i].Time <= now) count++;
+        var result = new double[count * 5];
+        var k = 0;
+        for (var i = start; i < end; i++)
+        {
+            var hit = impacts[i];
+            if (hit.Time <= now - duration || hit.Time > now) continue;
+            result[k++] = hit.Point.X; result[k++] = hit.Point.Y; result[k++] = hit.Point.Z;
+            result[k++] = hit.Impulse; result[k++] = (now - hit.Time) / duration;
+        }
+        return result;
+    }
 
     [JSExport] public static void Hold() => remainder = 0;
 

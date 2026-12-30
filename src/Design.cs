@@ -3,10 +3,114 @@ using System.Globalization;
 /// <summary>실험 장치 하나의 배치와 치수. Sculta 코드와 충돌체를 같은 값에서 만든다.</summary>
 public struct Fixture { public bool On; public double X, Z, Yaw, P1, P2, P3; }
 
+/// <summary>배치할 때만 Y축을 없애 GJK로 바닥에 투영한 두 형상의 간격을 잰다.</summary>
+internal readonly struct Footprint(double x, double z, M rotation, Shape? single, List<Shape>? parts = null, double pivot = 0)
+{
+    // 물체는 외피 하나, 장치는 부품 목록과 시소의 경우 움직이는 판 하나를 더 쓴다.
+    readonly V center = new(x, 0, z);
+    readonly M basis = rotation;
+    M Projection => new(basis.A, default, basis.C);
+    V Origin(Shape shape) => shape == single ? new(center.X, pivot, center.Z) : center;
+    int Count => (parts?.Count ?? 0) + (single == null ? 0 : 1);
+    Shape this[int i] => parts != null && i < parts.Count ? parts[i] : single!;
+
+    // GJK와 마찬가지로 단일 스레드에서 두 지지점 계산용 몸체를 재사용한다.
+    static readonly Body a = new(), b = new();
+
+    public Shape? Blocker(in Footprint other)
+    {
+        a.X = center; a.R = Projection;
+        b.X = other.center; b.R = other.Projection;
+        for (var i = 0; i < Count; i++)
+        {
+            a.Shape = this[i];
+            for (var j = 0; j < other.Count; j++)
+            {
+                b.Shape = other[j];
+                if (Placement.TooClose(a, b)) return b.Shape;
+            }
+        }
+        return null;
+    }
+
+    // 거부된 배치 안쪽이 아니라, 직전 유효 배치에서 가장 가까운 상대 부품의 표면에 표시한다.
+    public V PointOn(in Footprint other, Shape blocker)
+    {
+        a.R = basis;
+        b.R = other.basis;
+        b.Shape = blocker;
+        b.X = other.Origin(blocker);
+        var nearest = double.PositiveInfinity;
+        var point = default(V);
+        for (var i = 0; i < Count; i++)
+        {
+            a.Shape = this[i];
+            a.X = Origin(a.Shape);
+            var n = (b.X - a.X).Unit();
+            var gap = Gjk.Distance(a, b, nearest, ref n, out _, out var surface);
+            if (gap >= nearest) continue;
+            nearest = gap;
+            point = surface;
+            if (gap <= 0) break;
+        }
+        return point;
+    }
+}
+
+/// <summary>각 부품의 회전한 외곽을 빼고 남은 실험대 안쪽의 원점 이동 범위.</summary>
+internal struct Placement()
+{
+    double minX = -Design.InnerX, maxX = Design.InnerX;
+    double minZ = -Design.InnerZ, maxZ = Design.InnerZ;
+
+    public void Include(Shape shape, in M rotation)
+    {
+        // 회전행렬의 각 행은 물체 좌표로 본 실험대 축이다. 질량중심은 대칭일 필요가 없다.
+        double Extent(V axis) => V.Dot(shape.Support(axis), axis) + shape.Radius;
+        minX = Math.Max(minX, Extent(-rotation.A) - Design.InnerX);
+        maxX = Math.Min(maxX, Design.InnerX - Extent(rotation.A));
+        minZ = Math.Max(minZ, Extent(-rotation.C) - Design.InnerZ);
+        maxZ = Math.Min(maxZ, Design.InnerZ - Extent(rotation.C));
+    }
+
+    public static bool TooClose(Body a, Body b)
+    {
+        const double clearance = .005;
+        var delta = b.X - a.X;
+        var distance2 = V.Dot(delta, delta);
+        var reach = a.Shape.Bound + b.Shape.Bound + clearance;
+        if (distance2 > reach * reach) return false;
+        var n = distance2 > 0 ? delta.Unit() : new V(1, 0, 0);
+        return Gjk.Distance(a, b, clearance, ref n, out _, out _) < clearance;
+    }
+
+    public readonly double[] Place(ref double x, ref double z)
+    {
+        // 시소 축 돌출과 판의 두께를 위한 여유를 두고 슬라이더의 1 cm 눈금 안쪽으로 반올림한다.
+        const double margin = .002;
+        static double Lower(double value) => Math.Ceiling((value + margin) * 100) / 100;
+        double left = Lower(minX), right = -Lower(-maxX), back = Lower(minZ), front = -Lower(-maxZ);
+        x = Math.Clamp(x, left, right);
+        z = Math.Clamp(z, back, front);
+        return [x, z, left, right, back, front];
+    }
+
+    // 회전하는 물체의 한 계산 단계 안에서 생기는 잔여 침투와 보간 오차만 보정한다.
+    public static void Contain(ref V center, Shape shape, in M rotation)
+    {
+        if (Math.Abs(center.X) + shape.Bound <= Design.InnerX && Math.Abs(center.Z) + shape.Bound <= Design.InnerZ) return;
+        var range = new Placement();
+        range.Include(shape, rotation);
+        center.X = Math.Clamp(center.X, range.minX, range.maxX);
+        center.Z = Math.Clamp(center.Z, range.minZ, range.maxZ);
+    }
+}
+
 /// <summary>실험대와 장치의 설계. 좌표는 장치 자신의 기준이고 위쪽은 +Y이다.</summary>
 public static class Design
 {
     public const double Length = 4.4, Width = 2.6, Rail = .07, RailWidth = .04, Thick = .08;
+    internal const double InnerX = Length / 2 - RailWidth, InnerZ = Width / 2 - RailWidth;
     public const double RampWidth = .9, PlankWidth = .5, PlankThick = .03, PlankDensity = 80, Cheek = .03, BarWidth = .9;
     public const int Deck = 0, Ramp = 1, Seesaw = 2, Obstacles = 3, Plank = 4;
 
@@ -22,10 +126,7 @@ public static class Design
         {
             case Deck:
                 Block(-l, l, -Thick, 0, -w, w);
-                Block(-l, l, 0, Rail, -w, -w + RailWidth);
-                Block(-l, l, 0, Rail, w - RailWidth, w);
-                Block(-l, -l + RailWidth, 0, Rail, -w + RailWidth, w - RailWidth);
-                Block(l - RailWidth, l, 0, Rail, -w + RailWidth, w - RailWidth);
+                // 레일은 낮은 상자 대신 안쪽 면을 위로 연장한 네 평면으로 World에서 처리한다.
                 Block(-l - .1, -l - .04, -Thick, post, -w, -w + .16);
                 Block(-80, 80, -1, -Thick, -80, 80);
                 break;
