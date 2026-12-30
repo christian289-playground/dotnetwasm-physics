@@ -9,7 +9,10 @@ export async function verify(test) {
   let browser;
   const errors = [];
   try {
-    browser = await chromium.launch({ channel: 'chrome', args: ['--use-angle=swiftshader'] });
+    // getImageData 반복 중 2D 래스터 방식이 바뀌면 같은 고리도 가장자리 픽셀이 달라진다.
+    browser = await chromium.launch({
+      channel: 'chrome', args: ['--use-angle=swiftshader', '--disable-accelerated-2d-canvas']
+    });
     const context = await browser.newContext({ locale: 'ko-KR', viewport: { width: 1366, height: 820 } });
     const page = await context.newPage();
     const fetched = new Set();

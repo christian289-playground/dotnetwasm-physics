@@ -29,9 +29,8 @@ await verify(async (page, checkPage) => {
   assert.ok(dropTriangles > 0 && dropTriangles < triangles, '장치 제거 후 삼각형 수');
   assert.ok(dropCalls > 0 && dropCalls < calls, '장치 제거 후 그리기 호출 수');
 
-  // 투명한 효과 레이어에서 서로 떨어진 발광 구간을 센다. 물체 수나 충돌 기록을 대신 읽지 않는다.
-  const flashes = async frame => {
-    if (frame !== undefined) await slide('#scrub', frame);
+  // 투명한 효과 레이어에서 서로 떨어진 발광 구간을 센다.
+  const flashes = async () => {
     return page.evaluate(async () => {
       await new Promise(requestAnimationFrame);
       const canvas = document.querySelector('#impacts');
@@ -51,6 +50,20 @@ await verify(async (page, checkPage) => {
     });
   };
 
+  const impactFrame = async frame => {
+    await slide('#scrub', frame);
+    // 시각은 입력과 함께 바뀌지만 캔버스는 다음 렌더링에서 갱신된다.
+    // 해당 그리기를 마친 뒤 다음 프레임에서 픽셀을 읽고 원본 충돌 자료도 함께 비교한다.
+    const sample = await page.evaluate(async () => {
+      await new Promise(requestAnimationFrame);
+      const runtime = globalThis.getDotnetRuntime(0);
+      const { Lab } = await runtime.getAssemblyExports(runtime.getConfig().mainAssemblyName);
+      return { cursor: Lab.Info()[1], hits: Array.from(Lab.VisibleImpacts()) };
+    });
+    assert.equal(sample.cursor, frame, '기록 탐색 위치');
+    return { hits: sample.hits, bands: await flashes() };
+  };
+
   // 같은 높이에서 떨어뜨리면 질량과 상관없이 √(2h/g)에 닿는다.
   await page.click('[data-speed="1"]');
   await runUntil(1);
@@ -64,11 +77,12 @@ await verify(async (page, checkPage) => {
   await page.waitForFunction(() => +document.querySelector('#scrub').max >= 150, null, { timeout: 60000 });
   await page.click('#play');
   await page.click('[data-view="top"]');
-  assert.deepEqual(await flashes(65), [], '실제 접촉 전에 효과가 나타남');
-  const simultaneous = await flashes(67);
-  assert.equal(simultaneous.length, 5, '다섯 물체가 동시에 바닥에 닿으면 다섯 곳에서 빛남');
-  assert.deepEqual(await flashes(110), [], '효과가 사라지지 않음');
-  assert.deepEqual(await flashes(67), simultaneous, '되감으면 같은 위치와 크기로 표시');
+  assert.deepEqual(await impactFrame(65), { hits: [], bands: [] }, '실제 접촉 전에 효과가 나타남');
+  const simultaneous = await impactFrame(67);
+  assert.equal(simultaneous.hits.length, 5 * 5, '접촉 다섯 곳의 좌표·충격량·진행률');
+  assert.equal(simultaneous.bands.length, 5, '다섯 물체가 동시에 바닥에 닿으면 다섯 곳에서 빛남');
+  assert.deepEqual(await impactFrame(110), { hits: [], bands: [] }, '효과가 사라지지 않음');
+  assert.deepEqual(await impactFrame(67), simultaneous, '되감으면 같은 위치와 크기로 표시');
   await slide('#scrub', 150);
   const before = await page.textContent('#table tbody');
   await slide('#scrub', 40);
@@ -78,7 +92,7 @@ await verify(async (page, checkPage) => {
   for (let i = 40; i < 150; i++) await page.click('#step');
   assert.equal(await page.getAttribute('#scrub', 'max'), '150', '이후 기록이 새 결과로 바뀌지 않음');
   assert.equal(await page.textContent('#table tbody'), before, '되감기 후 재개 결과가 다름');
-  assert.deepEqual(await flashes(67), simultaneous, '재개한 기록에 과거 효과가 중복되거나 누락됨');
+  assert.deepEqual(await impactFrame(67), simultaneous, '재개한 기록에 과거 효과가 중복되거나 누락됨');
   await slide('#scrub', 150);
   await page.click('[data-view="all"]');
 
