@@ -103,13 +103,13 @@
 
     <section class="panel notes" id="dev-notes" aria-labelledby="notes-title">
       <h2 id="notes-title">개발 노트</h2>
-      <p>화면은 Three.js가 WebGL 2로 그리고, 물리는 .NET 11 WebAssembly에서 C#이 계산합니다. 서버 없이 이 브라우저 안에서 모두 실행됩니다.</p>
+      <p>화면은 Three.js가 WebGL 2로 그리고, 물리는 .NET 11 WebAssembly에서 C#이 계산합니다. 제목 옆에서 Silk.NET을 고르면 화면도 C#이 그립니다. 서버 없이 이 브라우저 안에서 모두 실행됩니다.</p>
 
       <ol class="flow" aria-label="처리 순서">
         <li><strong>형상 준비</strong><span>SimReady GLB에서 모형과 질량을 읽고, Sculta가 실험 장치를 만듭니다.</span></li>
         <li><strong>물리 계산</strong><span>C#이 1/240초마다 충돌, 마찰, 반발을 풉니다.</span></li>
         <li><strong>기록</strong><span>C#이 1/120초마다 전체 상태를 저장합니다.</span></li>
-        <li><strong>화면</strong><span>Three.js가 C#에서 받은 위치와 회전대로 물체를 그립니다.</span></li>
+        <li><strong>화면</strong><span>Three.js나 Silk.NET이 C#에서 받은 위치와 회전대로 물체를 그립니다.</span></li>
       </ol>
 
       <div class="note-grid">
@@ -125,6 +125,12 @@
             <span>삼각형 <data id="triangles"></data>개</span>
             <span>그리기 호출 <data id="draw-calls"></data>회</span>
           </p>
+        </article>
+        <article>
+          <h3>Silk.NET 렌더러</h3>
+          <p>제목 옆에서 Silk.NET을 고르면 C#으로 만든 렌더러가 같은 장면을 그립니다. 이때만 별도의 .NET 런타임을 포함해 약 3.5 MB를 더 받습니다. 불러오지 못하거나 그리다가 문제가 생기면 Three.js로 돌아옵니다.</p>
+          <p>모형 읽기와 시점 조작, 물체 선택은 계속 Three.js가 맡습니다. 빛과 재질을 계산하는 셰이더 코드도 Three.js가 만든 것을 그대로 씁니다. C#은 화면에 보이는 물체를 골라 그릴 순서를 정하고, 그림자 맵을 만든 뒤 Silk.NET으로 WebGL 2를 호출합니다.</p>
+          <p>어느 쪽을 골라도 화면은 같아야 합니다. 자동 검사는 같은 장면을 두 렌더러로 그려 픽셀과 작업량을 비교합니다.</p>
         </article>
         <article>
           <h3>C# 물리 엔진</h3>
@@ -167,6 +173,8 @@
       <h3>소스 코드</h3>
       <ul class="files">
         <li><a href="https://github.com/christian289-playground/dotnetwasm-physics/blob/master/web/scene.js">web/scene.js</a> 조명, 카메라, 끌기</li>
+        <li><a href="https://github.com/christian289-playground/dotnetwasm-physics/blob/master/silk/Frame.cs">silk/Frame.cs</a> Silk.NET으로 그리는 C# 렌더러</li>
+        <li><a href="https://github.com/christian289-playground/dotnetwasm-physics/blob/master/silk/bridge.js">silk/bridge.js</a> Three.js 장면을 C#에 전달</li>
         <li><a href="https://github.com/christian289-playground/dotnetwasm-physics/blob/master/web/app.js">web/app.js</a> 모형과 실험 조작부 연결</li>
         <li><a href="https://github.com/christian289-playground/dotnetwasm-physics/blob/master/web/chart.js">web/chart.js</a> 그래프와 기록 탐색</li>
         <li><a href="https://github.com/christian289-playground/dotnetwasm-physics/blob/master/web/lab.js">web/lab.js</a> .NET과 Sculta 초기화</li>
