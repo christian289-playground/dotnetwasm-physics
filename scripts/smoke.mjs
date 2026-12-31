@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { verify } from './browser.mjs';
+import { compareRenderers } from './renderers.mjs';
 
 const near = (actual, expected, tolerance, what) => assert.ok(Math.abs(actual - expected) <= tolerance, `${what}: ${actual} (기대 ${expected} ± ${tolerance})`);
 
@@ -22,6 +23,7 @@ await verify(async (page, checkPage) => {
   const renderCounts = () => page.locator('#render-info data').evaluateAll(items =>
     items.map(item => Number(item.textContent.replaceAll(',', ''))));
   const [triangles, calls] = await renderCounts();
+  await compareRenderers(page, '.viewport', { sample: renderCounts });
 
   await page.click('[data-preset="1"]');
   await page.waitForFunction(previous => Number(document.querySelector('#triangles').value) < previous, triangles);
