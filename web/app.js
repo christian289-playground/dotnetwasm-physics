@@ -281,7 +281,8 @@ const countFormat = new Intl.NumberFormat('ko-KR');
 
 // Three.js r188은 그림자 패스 직전에 통계를 초기화한다.
 function showStats() {
-  const stats = view.stats;
+  const stats = view.stats, name = `${view.renderer} · WebGL 2`;
+  if ($('#renderer').textContent !== name) $('#renderer').textContent = name;
   if (stats.triangles !== Number(triangles.value)) {
     triangles.value = stats.triangles;
     triangles.textContent = countFormat.format(stats.triangles);
@@ -597,7 +598,6 @@ try {
   usePreset(0);
   await building;
   view.render(); drawLabels(); showStats(); drawChart();
-  $('#renderer').textContent = `Three.js r${THREE.REVISION} · WebGL 2`;
   $('#render-info').hidden = false;
   for (const id of ['play', 'step', 'reset', 'scrub']) $(`#${id}`).disabled = false;
   requestAnimationFrame(frame);

@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { createSwitch } from '../silk/switch.js';
 
 const views = { all: [1.9, 2.45, 4.15], side: [0, .75, 5.2], top: [0, 5.6, 0] };
 
 // 화면만 담당한다. 자세와 크기는 모두 C#에서 받은 값을 그대로 쓴다.
 export function createScene(canvas, { pick, drag }) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  const output = createSwitch(renderer);
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -55,6 +57,7 @@ export function createScene(canvas, { pick, drag }) {
 
   let dirty = true;
   controls.addEventListener('change', () => { dirty = true; });
+  output.mount(document.querySelector('.intro'), () => { dirty = true; });
 
   function resize() {
     const { clientWidth: w, clientHeight: h } = canvas.parentElement;
@@ -153,12 +156,13 @@ export function createScene(canvas, { pick, drag }) {
       const p = point.clone().project(camera);
       return { x: (p.x + 1) / 2 * canvas.clientWidth, y: (1 - p.y) / 2 * canvas.clientHeight, visible: p.z < 1 };
     },
-    get stats() { return renderer.info.render; },
+    get stats() { return output.info; },
+    get renderer() { return output.name; },
     render() {
       controls.update();
       if (!dirty) return false;
       dirty = false;
-      renderer.render(scene, camera);
+      output.render(scene, camera);
       return true;
     }
   };
